@@ -3,6 +3,8 @@ This package facilitates the download of data from the ENA in fastq format.
 To use it, you need to provide the accession number of the data you want to download.
 """
 __version__ = '0.3.1'
+from platform import platform
+
 import requests
 import os
 import subprocess as sp
@@ -64,7 +66,7 @@ def is_valid_accession(accession: str) -> bool:
         raise ValueError(f"Invalid accession number: {accession}")
     return True
 
-def get_accession_info(accession: str) -> Dict[str, str]:
+def get_accession_info(accession: str, platform: str, library_strategy: str) -> Dict[str, str]:
     """
     Get information about the accession number.
 
@@ -72,6 +74,10 @@ def get_accession_info(accession: str) -> Dict[str, str]:
     ----------
     accession : str
         The accession number of the data to download.
+    platform : str
+        The instrument platform to filter the data (e.g., "ILLUMINA").
+    library_strategy : str
+        The library strategy to filter the data (e.g., "WGS").
 
     Returns
     -------
@@ -80,7 +86,7 @@ def get_accession_info(accession: str) -> Dict[str, str]:
 
     Examples
     --------
-    >>> get_accession_info("ERR11466368")
+    >>> get_accession_info("ERR11466368", "ILLUMINA", "WGS")
     {'run_accession': 'ERR11466368', 'instrument_model': 'Illumina NovaSeq 6000', 'instrument_platform': 'ILLUMINA', 'library_strategy': 'WGS', 'library_layout': 'PAIRED', 'library_source': 'GENOMIC'}
     """
     time.sleep(sleep_time)
@@ -104,9 +110,14 @@ def get_accession_info(accession: str) -> Dict[str, str]:
     if len(data) == 0:
         raise ValueError(f"No data found for {accession}")
 
-    return data
+    filtered_data = []
+    for d in data:
+        if d['instrument_platform'] == platform and d['library_strategy'] == library_strategy:
+            filtered_data.append(d)
 
-def extract_data_path(accession: str, platform: str, library_strategy: str) -> Dict[str, str]:
+    return filtered_data
+
+def extract_data_path(run_data: List[dict]) -> Dict[str, str]:
     """
     Get the URL of the data to download.
 
@@ -125,19 +136,13 @@ def extract_data_path(accession: str, platform: str, library_strategy: str) -> D
     >>> extract_data_path("ERR11466368")
     ['ftp.sra.ebi.ac.uk/vol1/fastq/ERR114/068/ERR11466368/ERR11466368_1.fastq.gz', 'ftp.sra.ebi.ac.uk/vol1/fastq/ERR114/068/ERR11466368/ERR11466368_2.fastq.gz']
     """
-    data = get_accession_info(accession)
+    # data = get_accession_info(accession)
     files = {}
-    for d in data:
-        if d['instrument_platform'] == platform and d['library_strategy'] == library_strategy:
-            tmpfiles = d['fastq_ftp'].split(";")
-            tmpmd5s = d['fastq_md5'].split(";")
-            for f, m in zip(tmpfiles, tmpmd5s):
-                files[f] = m
-        else:
-            logging.debug(f"Skipping {d['run_accession']} due to platform/library strategy mismatch (found: {d['instrument_platform']}/{d['library_strategy']}, expected: {platform}/{library_strategy})")
-    
-    if len(files) == 0:
-        raise ValueError(f"No data found for {accession}")
+    for d in run_data:
+        tmpfiles = d['fastq_ftp'].split(";")
+        tmpmd5s = d['fastq_md5'].split(";")
+        for f, m in zip(tmpfiles, tmpmd5s):
+            files[f] = m
     
     return files
 
@@ -302,13 +307,37 @@ def ftp_get_file(ftp: FTP, url: str, tmpdirname: str) -> None:
                 logging.error(f"Failed to download {filename} after {max_attempts} attempts.")
                 raise
 
-def ftp_download_data(accession: str, output_directory: str, files: Dict[str, str]) -> None:
+def ncbi_download_data(tmpdirname: str, run_data: List[dict], threads=4) -> None:
+    # This function is a placeholder for future implementation of NCBI download functionality.
+    # download form https://sra-pub-run-odp.s3.amazonaws.com/sra/ERR13093957/ERR13093957
+    # then use fasterq-dump to convert to fastq
+    # finally zip with pigz
+
+    for d in run_data:
+        run_accession = d['run_accession']
+        url = f"https://sra-pub-run-odp.s3.amazonaws.com/sra/{run_accession}/{run_accession}"
+        logging.info(f"Downloading {url} into {tmpdirname}")
+        sp.run(f"curl -o {os.path.join(tmpdirname, run_accession)} {url}", shell=True, check=True)
+        logging.info(f"Converting {run_accession} to fastq format")
+        sp.run(f"fasterq-dump --split-3 -O {tmpdirname} {os.path.join(tmpdirname, run_accession)}", shell=True, check=True)
+        logging.info(f"Compressing fastq files for {run_accession}")
+        sp.run(f"pigz -p {threads} {os.path.join(tmpdirname, run_accession)}_*.fastq", shell=True, check=True)
+        os.remove(os.path.join(tmpdirname, run_accession))
+
+def sracha_download_data(tmpdirname: str, run_data: List[dict], threads=4) -> None:
+    for d in run_data:
+        run_accession = d['run_accession']
+        command = f"sracha get {run_accession} -O {tmpdirname}"
+        logging.info(f"Running command: {command}")
+        sp.run(command, shell=True, check=True)
+
+def ftp_download_data(run_data: List[dict], tmpdirname: str) -> None:
     """Download data from the ENA via FTP, with HTTP fallback.
 
     Parameters
     ----------
-    accession : str
-        The accession number of the data to download.
+    run_data : List[dict]
+        The run data containing information about the files to download.
     output_directory : str
         The directory to download the data to.
     files : dict
@@ -319,80 +348,89 @@ def ftp_download_data(accession: str, output_directory: str, files: Dict[str, st
     None
     """
 
+    files = extract_data_path(run_data)
+
+
     urls = list(files.keys())
     md5s = files
 
-    logging.debug(f"Downloading data for {accession}")
 
-    with tempfile.TemporaryDirectory() as tmpdirname:
-        for url in urls:
-            filename = url.split('/')[-1]
-            download_success = False
 
-            # Try FTP first
+    
+    for url in urls:
+        filename = url.split('/')[-1]
+        download_success = False
+
+        # Try FTP first
+        try:
+            ftp = FTP('ftp.sra.ebi.ac.uk')
+            ftp.login('anonymous')
+            ftp_get_file(ftp, url, tmpdirname)
+            ftp.quit()
+            download_success = True
+            logging.info(f"Successfully downloaded {filename} via FTP")
+        except Exception as ftp_error:
+            logging.warning(f"FTP download failed for {filename}: {ftp_error}")
             try:
-                ftp = FTP('ftp.sra.ebi.ac.uk')
-                ftp.login('anonymous')
-                ftp_get_file(ftp, url, tmpdirname)
                 ftp.quit()
+            except:
+                pass
+
+            # Fallback to HTTP
+            logging.info(f"Attempting HTTP download for {filename}...")
+            try:
+                http_get_file(url, tmpdirname)
                 download_success = True
-                logging.info(f"Successfully downloaded {filename} via FTP")
-            except Exception as ftp_error:
-                logging.warning(f"FTP download failed for {filename}: {ftp_error}")
-                try:
-                    ftp.quit()
-                except:
-                    pass
+                logging.info(f"Successfully downloaded {filename} via HTTP")
+            except Exception as http_error:
+                logging.error(f"HTTP download also failed for {filename}: {http_error}")
+                raise ValueError(f"Failed to download {filename} via both FTP and HTTP") from http_error
 
-                # Fallback to HTTP
-                logging.info(f"Attempting HTTP download for {filename}...")
-                try:
-                    http_get_file(url, tmpdirname)
-                    download_success = True
-                    logging.info(f"Successfully downloaded {filename} via HTTP")
-                except Exception as http_error:
-                    logging.error(f"HTTP download also failed for {filename}: {http_error}")
-                    raise ValueError(f"Failed to download {filename} via both FTP and HTTP") from http_error
+        if not download_success:
+            raise ValueError(f"Failed to download {filename}")
 
-            if not download_success:
-                raise ValueError(f"Failed to download {filename}")
+        # Check md5 checksum
+        md5 = md5s[url]
+        download_md5 = md5sum(os.path.join(tmpdirname, filename))
+        md5_match = md5 == download_md5
+        logging.debug(f"MD5 checksum for {filename} = {md5_match} (expected: {md5}, got: {download_md5})")
+        if not md5_match:
+            raise ValueError(f"MD5 checksum failed for {url}")
 
-            # Check md5 checksum
-            md5 = md5s[url]
-            download_md5 = md5sum(os.path.join(tmpdirname, filename))
-            md5_match = md5 == download_md5
-            logging.debug(f"MD5 checksum for {filename} = {md5_match} (expected: {md5}, got: {download_md5})")
-            if not md5_match:
-                raise ValueError(f"MD5 checksum failed for {url}")
-
-        if accession.startswith('SAM'):
-            forward_reads = sorted([f'{tmpdirname}/{f}' for f in os.listdir(tmpdirname) if f.endswith('_1.fastq.gz')])
-            reverse_reads = sorted([f'{tmpdirname}/{f}' for f in os.listdir(tmpdirname) if f.endswith('_2.fastq.gz')])
-            if len(forward_reads) == 0 or len(reverse_reads) == 0:
-                raise ValueError(f"Download failed for {accession}")
-
-            sp.run(f"cat {' '.join(forward_reads)} > {os.path.join(tmpdirname, accession + '_1.fastq.gz')}", shell=True, check=True)
-            sp.run(f"cat {' '.join(reverse_reads)} > {os.path.join(tmpdirname, accession + '_2.fastq.gz')}", shell=True, check=True)
-
-            # remove the original files
-            for f in forward_reads + reverse_reads:
-                os.remove(os.path.join(tmpdirname, f))
-        
-        # move the files to the output directory
-        if not os.path.exists(output_directory):
-            os.mkdir(output_directory)
-        for f in os.listdir(tmpdirname):
-            logging.debug(f"Moving {f} to {output_directory}")
-            shutil.move(os.path.join(tmpdirname, f), os.path.join(output_directory, f))
 
     return None
+
+def combine_fastq_files(accession: str, tmpdirname: str, output_directory: str) -> None:
+    if accession.startswith('SAM'):
+        forward_reads = sorted([f'{tmpdirname}/{f}' for f in os.listdir(tmpdirname) if f.endswith('_1.fastq.gz')])
+        reverse_reads = sorted([f'{tmpdirname}/{f}' for f in os.listdir(tmpdirname) if f.endswith('_2.fastq.gz')])
+        if len(forward_reads) == 0 or len(reverse_reads) == 0:
+            print(os.listdir(tmpdirname))
+            raise ValueError(f"Download failed for {accession}")
+
+        sp.run(f"cat {' '.join(forward_reads)} > {os.path.join(tmpdirname, accession + '_1.fastq.gz')}", shell=True, check=True)
+        sp.run(f"cat {' '.join(reverse_reads)} > {os.path.join(tmpdirname, accession + '_2.fastq.gz')}", shell=True, check=True)
+
+        # remove the original files
+        for f in forward_reads + reverse_reads:
+            os.remove(os.path.join(tmpdirname, f))
+    
+    # move the files to the output directory
+    if not os.path.exists(output_directory):
+        os.mkdir(output_directory)
+    for f in os.listdir(tmpdirname):
+        logging.debug(f"Moving {f} to {output_directory}")
+        shutil.move(os.path.join(tmpdirname, f), os.path.join(output_directory, f))
+
+
 
 def main(
         accession: str,  
         output_directory: str,
         platform: str,
         library_strategy: str,
-        show_progress: bool = True
+        show_progress: bool = True,
+        provider: str = 'ena',
     ) -> None:
     """
     Function that calls all the other functions to download data from the ENA.
@@ -416,16 +454,32 @@ def main(
     _show_progress = show_progress
     
     is_valid_accession(accession)
+
+    run_data = get_accession_info(accession, platform, library_strategy)
+    print(run_data)
     
-    files = extract_data_path(accession, platform, library_strategy)
-
-
-    ftp_download_data(
-        accession=accession,
-        output_directory=output_directory,
-        files=files
-    )
-
+    with tempfile.TemporaryDirectory() as tmpdirname:
+        # ncbi_download_data(
+        #     tmpdirname=tmpdirname,
+        #     run_data=run_data,
+        # )
+        if provider == 'sracha':
+            sracha_download_data(
+                run_data=run_data,
+                tmpdirname=tmpdirname,
+            )
+        elif provider == 'ena':
+            ftp_download_data(
+                run_data=run_data,
+                tmpdirname=tmpdirname,
+            )
+        else:
+            raise ValueError(f"Unsupported download mode: {provider}")
+        combine_fastq_files(
+            accession=accession,
+            tmpdirname=tmpdirname,
+            output_directory=output_directory,
+        )
     
     return None
 
@@ -443,6 +497,7 @@ def cli():
     argparser.add_argument('--outdir', default=".", type=str, help='Output directory to download the data to')
     argparser.add_argument('--platform', type=str, default="ILLUMINA", help='Instrument platform to filter the data')
     argparser.add_argument('--library_strategy', type=str, default='WGS', help='Library strategy to filter the data')
+    argparser.add_argument('--provider', type=str, default='ENA', choices=['ENA','NCBI','SRACHA'], help='Data provider to download the data')
     argparser.add_argument('--no-progress', action='store_true', help='Disable progress bar display')
     argparser.add_argument('--debug', action='store_true', help='Print debug information')
     argparser.add_argument('--version', action='version', version=f'%(prog)s {__version__}')
@@ -451,4 +506,11 @@ def cli():
     if args.debug:
         logging.getLogger().setLevel(logging.DEBUG)
 
-    main(args.accession, args.outdir, args.platform, args.library_strategy, show_progress=not args.no_progress)
+    main(
+        args.accession, 
+        args.outdir, 
+        args.platform, 
+        args.library_strategy, 
+        show_progress=not args.no_progress, 
+        provider=args.provider.lower()
+    )
