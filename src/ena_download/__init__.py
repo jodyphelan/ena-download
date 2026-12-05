@@ -400,27 +400,40 @@ def ftp_download_data(run_data: List[dict], tmpdirname: str) -> None:
 
     return None
 
-def combine_fastq_files(accession: str, tmpdirname: str, output_directory: str) -> None:
+def combine_fastq_files(accession: str, tmpdirname: str, output_directory: str, layout: str) -> None:
     if accession.startswith('SAM'):
-        forward_reads = sorted([f'{tmpdirname}/{f}' for f in os.listdir(tmpdirname) if f.endswith('_1.fastq.gz')])
-        reverse_reads = sorted([f'{tmpdirname}/{f}' for f in os.listdir(tmpdirname) if f.endswith('_2.fastq.gz')])
-        if len(forward_reads) == 0 or len(reverse_reads) == 0:
-            print(os.listdir(tmpdirname))
-            raise ValueError(f"Download failed for {accession}")
+        if layout == 'PAIRED':
+            forward_reads = sorted([f'{tmpdirname}/{f}' for f in os.listdir(tmpdirname) if f.endswith('_1.fastq.gz')])
+            reverse_reads = sorted([f'{tmpdirname}/{f}' for f in os.listdir(tmpdirname) if f.endswith('_2.fastq.gz')])
+            if len(forward_reads) == 0 or len(reverse_reads) == 0:
+                print(os.listdir(tmpdirname))
+                raise ValueError(f"Download failed for {accession}")
 
-        sp.run(f"cat {' '.join(forward_reads)} > {os.path.join(tmpdirname, accession + '_1.fastq.gz')}", shell=True, check=True)
-        sp.run(f"cat {' '.join(reverse_reads)} > {os.path.join(tmpdirname, accession + '_2.fastq.gz')}", shell=True, check=True)
+            sp.run(f"cat {' '.join(forward_reads)} > {os.path.join(tmpdirname, accession + '_1.fastq.gz')}", shell=True, check=True)
+            sp.run(f"cat {' '.join(reverse_reads)} > {os.path.join(tmpdirname, accession + '_2.fastq.gz')}", shell=True, check=True)
 
-        # remove the original files
-        for f in forward_reads + reverse_reads:
-            os.remove(os.path.join(tmpdirname, f))
+            # remove the original files
+            for f in forward_reads + reverse_reads:
+                os.remove(f)
+        elif layout == 'SINGLE':
+            single_reads = sorted([f'{tmpdirname}/{f}' for f in os.listdir(tmpdirname) if f.endswith('.fastq.gz')])
+            if len(single_reads) == 0:
+                print(os.listdir(tmpdirname))
+                raise ValueError(f"Download failed for {accession}")
+
+            sp.run(f"cat {' '.join(single_reads)} > {os.path.join(tmpdirname, accession + '.fastq.gz')}", shell=True, check=True)
+
+            # remove the original files
+            for f in single_reads:
+                os.remove(f)
     
     # move the files to the output directory
     if not os.path.exists(output_directory):
         os.mkdir(output_directory)
     for f in os.listdir(tmpdirname):
-        logging.debug(f"Moving {f} to {output_directory}")
-        shutil.move(os.path.join(tmpdirname, f), os.path.join(output_directory, f))
+        if f.endswith('.fastq.gz'):
+            logging.debug(f"Moving {f} to {output_directory}")
+            shutil.move(os.path.join(tmpdirname, f), os.path.join(output_directory, f))
 
 
 
@@ -456,7 +469,12 @@ def main(
     is_valid_accession(accession)
 
     run_data = get_accession_info(accession, platform, library_strategy)
-    print(run_data)
+
+    library_layouts = set([run['library_layout'] for run in run_data])
+    if len(library_layouts) > 1 or len(library_layouts) == 0:
+        raise ValueError(f"Inconsistent or missing library layouts found for accession {accession}: {library_layouts}")
+    else:
+        library_layout = library_layouts.pop()
     
     with tempfile.TemporaryDirectory() as tmpdirname:
         # ncbi_download_data(
@@ -475,11 +493,16 @@ def main(
             )
         else:
             raise ValueError(f"Unsupported download mode: {provider}")
+
+
+        
         combine_fastq_files(
             accession=accession,
             tmpdirname=tmpdirname,
             output_directory=output_directory,
+            layout=library_layout
         )
+        
     
     return None
 
