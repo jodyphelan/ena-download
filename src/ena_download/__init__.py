@@ -2,7 +2,7 @@
 This package facilitates the download of data from the ENA in fastq format.
 To use it, you need to provide the accession number of the data you want to download.
 """
-__version__ = '0.3.1'
+__version__ = '0.4.0'
 from platform import platform
 
 import requests
